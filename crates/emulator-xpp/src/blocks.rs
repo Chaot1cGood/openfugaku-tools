@@ -1357,6 +1357,7 @@ impl Device for Block {
             } else {
                 self.state.words.insert(base, merged);
             }
+            self.publish();
             return;
         }
         // A driver resets an engine by clearing the ready bit beside the start
