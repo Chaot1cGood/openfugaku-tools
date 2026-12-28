@@ -2430,9 +2430,10 @@ mod tests {
     }
 
     #[test]
-    fn picture_units_are_shared_but_the_h264_front_end_is_xt20_only() {
+    fn picture_units_are_shared_and_h264_front_ends_follow_the_board() {
         for (configuration, encoder) in [
             ("gfx50r-311", false),
+            ("x100f-212", true),
             ("xh1-215", false),
             ("xpro2-511", false),
             ("xt2-441", false),
@@ -2461,7 +2462,8 @@ mod tests {
                 (maps.xpp_picture_mapper, 0xfffd_4000, 142),
                 (maps.xpp_image_converter, 0xfffd_5000, 143),
             ] {
-                let unit = unit.unwrap();
+                let unit =
+                    unit.unwrap_or_else(|| panic!("{configuration} has no unit at {base:#x}"));
                 assert_eq!((unit.base, unit.irq_route), (base, irq), "{configuration}");
             }
             let recording: Vec<_> = maps
