@@ -1,7 +1,10 @@
 # X-M5 non-destructive workflow — RAM / SD-boot only
 
 **Branch:** `xm5-ram-sd-only` · **Camera:** Fujifilm X-M5 (`04cb:030c`, firmware `xm5-130`, SoC XP5)
-**Status:** planning · **Camera state:** 100% stock, zero internal writes so far.
+**Status:** executing — P1 complete (2026-12-28) · **Camera state:** 100% stock, zero internal writes so far.
+
+**Working agreements (owner, 2026-12-28):** only safe reversible work; keep it local — no draft PRs
+until substantial work is done. Commits and branch pushes continue per house rules.
 
 ---
 
@@ -72,15 +75,43 @@ Read-only: one session, two device-info queries (Product, InternalVersion), clos
 `DeviceFilter::Fujifilm` matches any `0x04cb` (`crates/usb/src/connection.rs:96-98`). **Stop when
 uncertain:** if the session errors, that *is* the answer (ff80 needs service mode) — proceed to P2.
 
+**Result (2026-12-28): ff80 does NOT answer in normal mode.** The probe found the camera
+(`04cb:030c`, one PTP interface), opened the connection, and the C0 session-open control request
+(`RequestKind::Open = 0xc0`, an 8-byte control transfer, `crates/usb/src/ff80/framing.rs:5-15`) came
+back **stalled**: `Transfer { stage: Control(Open), source: Stall }`. A stall is a definitive device
+rejection, not a timeout. The debug interface needs service mode, which re-enumerates the camera
+under the `04cb:ff80` diagnostic PID (`DeviceFilter::Diagnostic`). **P2 is mandatory. Rung 1 done.**
+
 ### P2 — service mode + deep backup (read-only to host) · *Rungs 2–4*
 
 The gateway to the full-flash backup, memory dump, and boot-ROM read. Read-only to the camera; all
 copies land on the host.
 
-- **P2a — discover the X-M5 service chord.** Not catalogued (36 of 52 bodies lack one). Discover it
-  empirically and record it in the catalog (body `controls.json` / facts). Known traps: on some bodies
-  the **OFF switch factory-resets in service mode**; **exit = pull the battery**. Verify chord entry
-  leaves no persistent trace (the guard is a RAM latch).
+**The X-M5 reader prepares itself.** `xm5-130` declares `"transport": "xp5-cmd-callback"`
+(`catalog/firmware/xm5/1.30/flash.generated.json:23`), so `requires_service_session` is **false**
+(`crates/workflows/src/flash.rs:367-372`): the X-Processor 5 command-callback reader refuses unless
+the reset guard is already armed, opens the RAM debug gate only for the capture, and restores the
+original value. We never write the guard. This matches the Dev Tools path in
+`apps/web/src/dev-tools/GETTING-STARTED.md`: 1) back up flash → 2) dump memory → stop; step 3
+(enable debug mode) is the deferred persistent write of §6 — *"A user who does not want debug mode
+stops after step 2."*
+
+- **P2a — enter service mode via the X-M5 chord.** Only 16 of 54 bodies have a catalogued
+  `boot.service` chord; the X-M5 has none. Candidates from XP5 siblings (every catalogued chord is
+  "<control> + shutter fully pressed"):
+  1. **`focus_stick.up` + `shutter_button` (full)** — the X-S20 (closest sibling), X-E5 and X100V
+     chord. Physically possible on the X-M5: its focus stick is a pad with an `up` direction
+     (debug key `8DIR_U`, `catalog/bodies/xm5/controls.json`) and its shutter has `full_press`
+     (S1+S2). **Try this first.**
+  2. `rear_command_dial.press` + `shutter_button` (full) — the X100VI / GFX100II chord, but the
+     X-M5's rear dial is `pushable: false`; unlikely.
+  3. Fallbacks (uncatalogued anywhere): `front_command_dial.press` / `menu_ok_button` + shutter.
+
+  **Entry (per GETTING-STARTED.md):** camera OFF → remove battery → reinsert → hold the chord →
+  power on. **Exit: pull the battery — in service mode the OFF switch factory-resets.** Confirm via
+  USB re-enumeration (`boot.service.usb: true` ⇒ the camera should reappear as `04cb:ff80`; it sits
+  at `04cb:030c` bus 003 today). Record the winning chord in `catalog/bodies/xm5/controls.json` as a
+  `boot.service` block (`{ "usb": true, "hold": [ … ] }` — the file is hand-authored, not generated).
 - **P2b — enter service mode; confirm re-enumeration.** The camera should present `04cb:ff80` (the
   `Diagnostic` filter requires that PID; `crates/usb/src/connection.rs:96-98`). Confirm with
   `lsusb -d 04cb`.
@@ -157,9 +188,11 @@ stop when uncertain.
 
 ## 8. Open questions / risks
 
-1. **X-M5 service chord is unknown** — discovery is empirical (P2a). If no chord exists, the deep
-   backup (P2) is unreachable and only the PTP-level work (already done) is available.
-2. **ff80 reachability in normal mode** — P1 answers this; it decides whether P2 can be skipped.
+1. **X-M5 service chord is unknown** — narrowed to a concrete candidate list (P2a); the X-S20 chord
+   (`focus_stick.up` + shutter full) is the first trial. If no chord works, the deep backup (P2) is
+   unreachable and only the PTP-level work (already done) is available.
+2. ~~ff80 reachability in normal mode~~ — **resolved by P1:** it stalls in normal mode; service mode
+   is mandatory.
 3. **XP5 memory-dump / boot-ROM entry point** — needs confirmation (P2e).
 4. **Service-mode side effects** — verify chord entry leaves no persistent trace and that the
    OFF-switch factory-reset trap is understood before the first entry.
