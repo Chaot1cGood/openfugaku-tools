@@ -1,0 +1,165 @@
+# X-M5 non-destructive workflow — RAM / SD-boot only
+
+**Branch:** `xm5-ram-sd-only` · **Camera:** Fujifilm X-M5 (`04cb:030c`, firmware `xm5-130`, SoC XP5)
+**Status:** planning · **Camera state:** 100% stock, zero internal writes so far.
+
+---
+
+## 1. The hard constraint
+
+Nothing in this plan may write to the camera's **internal flash**. Every operation must be one of:
+
+- **Read-only over USB** — PTP (PID `030c`) or the ff80 debug interface (PID `ff80`).
+- **RAM-only state** — register writes that vanish at power-cycle.
+- **SD-card resident** — Fujimod boot and all Fujimod state as JSON on the card.
+
+**Reversibility invariant:** pull the battery (and remove the SD) ⇒ the camera is stock. No step may
+leave a persistent trace in internal flash.
+
+The first *persistent* internal write is **enable-debug-mode** (Rung 5); the first *internal mod*
+install is Rung 7 (the point of no return). Both are **out of scope** here (§6).
+
+---
+
+## 2. Why this is feasible (verified from source)
+
+The valuable read-only work — full-flash backup, memory dump, boot-ROM read — is genuinely
+internal-write-free on XP5 bodies:
+
+| Fact | Evidence |
+|---|---|
+| Configuration has two disjoint address spaces: `Storage = 0` (internal flash) and `Ram = 1` | `crates/usb/src/ff80/commands/configuration.rs:11-14` |
+| The XP5 flash-backup path reads the reset guard and debug gate through `ConfigurationView::Ram` — never `Storage` | `crates/workflows/src/flash/xp5.rs`: `read_byte(session, ConfigurationView::Ram, guard_offset)`, `require(… == 1, "Existing reset guard must be 1")`, `original_gate = read_byte(… Ram, debug_offset)` |
+| "Borrowing" debug access = a verified **RAM** byte write (0→1), restored on exit | `write_byte_verified` writes the selected view then reads it back (`crates/usb/src/operations/configuration.rs`); `reader.restore()` at `xp5.rs:408` and `mapped.rs:249` |
+| Tests pin the behaviour: every borrowed byte is restored, and an unarmed guard refuses **before any write** | `crates/workflows/src/flash/xp5_tests.rs:236` `full_backup_restores_every_borrowed_byte_and_hashes_in_offset_order`, `:494` `only_the_reader_that_checks_the_guard_and_borrows_debug_access_skips_preparation`, `:506` `an_unarmed_reset_guard_or_other_camera_refuses_before_any_write` |
+| The reset guard is armed by the service chord as a **RAM latch** (must already read 1) and clears at power-cycle | `xp5.rs` `require(guard == 1, "Existing reset guard must be 1")` |
+
+X-M5 SD boot is **sd-boot-v1**: chord-based (`quick_menu_button` + `front_command_dial.press` at
+power-on) with **no stage-1 internal install** (unlike sd-boot-v2). Booting from SD is write-free.
+Five mods are marked inapplicable on xm5 for this reason: `sd-boot-v2-runtime`,
+`sd-boot-v2-stage1-internal-flash-install`, `hardware-divide`, `hardware-divide-history`,
+`live-view-speedups`.
+
+---
+
+## 3. Current state (done, read-only)
+
+- **Rung 0 ✓** — USB enumeration + identity: `04cb:030c` "X-M5 1.30" (PTP). USB mode verified =
+  **6 / RawConversion** (property `0xd16e`; the mode-6-gated backup passes).
+- **PTP settings/profile backup ✓** — `/tmp/opencode/xm5-settings.dat` (67,452 B, `FUJIFILMX-BACKUP`
+  v0100, model X-M5) + identity-bound receipt `/tmp/opencode/xm5-settings-receipt.json`. Covers user
+  settings **and** the C0–C7 banks/slots. Gated on mode 6 (`check(identity, 6)`; property `0xd16e`).
+  Further PTP-level reads (e.g. `archive` for C1–C7 + receipts) share the same mode-6 gate and are
+  available read-only on demand.
+- **Camera is stock.** Everything so far has been read-only. Zero internal writes.
+
+---
+
+## 4. Phases
+
+### P1 — ff80 probe (read-only) · *finishes Rung 1*
+
+**Question it answers:** does the ff80 debug interface respond on the normal-mode PTP device
+(`04cb:030c`), or only in service/debug mode (`04cb:ff80`)? This decides whether P2 needs service
+mode at all.
+
+```sh
+cargo build -p fujimod --features camera-sdk,usb --example ff80_probe   # E0282 fixed; builds clean
+./target/debug/examples/ff80_probe
+```
+
+Read-only: one session, two device-info queries (Product, InternalVersion), close.
+`DeviceFilter::Fujifilm` matches any `0x04cb` (`crates/usb/src/connection.rs:96-98`). **Stop when
+uncertain:** if the session errors, that *is* the answer (ff80 needs service mode) — proceed to P2.
+
+### P2 — service mode + deep backup (read-only to host) · *Rungs 2–4*
+
+The gateway to the full-flash backup, memory dump, and boot-ROM read. Read-only to the camera; all
+copies land on the host.
+
+- **P2a — discover the X-M5 service chord.** Not catalogued (36 of 52 bodies lack one). Discover it
+  empirically and record it in the catalog (body `controls.json` / facts). Known traps: on some bodies
+  the **OFF switch factory-resets in service mode**; **exit = pull the battery**. Verify chord entry
+  leaves no persistent trace (the guard is a RAM latch).
+- **P2b — enter service mode; confirm re-enumeration.** The camera should present `04cb:ff80` (the
+  `Diagnostic` filter requires that PID; `crates/usb/src/connection.rs:96-98`). Confirm with
+  `lsusb -d 04cb`.
+- **P2c — stage the flash-reader artifact** (inputs from `catalog/firmware/xm5/1.30/`):
+
+  ```sh
+  cargo run -p fujimod-workflows --example service_capture_plan -- FACTS.json   # offline readiness gate (no USB)
+  cargo run -p fujimod-workflows --example flash_reader_build  -- RECIPE.json   # build + stage the artifact
+  cargo run -p fujimod-workflows --example flash_reader_plan   -- ARTIFACT.json # validate offline against catalog
+  ```
+
+- **P2d — live whole-flash backup** (borrows debug access in RAM, reads flash out, restores):
+
+  ```sh
+  FUJIMOD_USB_DEVICE=<bus-port-hex> cargo run -p fujimod-workflows --example flash_backup -- \
+      ARTIFACT.json /tmp/opencode/xm5-flash-backup --execute
+  ```
+
+  `--execute` runs one stock call per page; `--spare` / `--pages` read subsets
+  (`crates/workflows/examples/flash_backup.rs`). Verify integrity by hashing in offset order (per the
+  xp5 tests). Device selection uses `FUJIMOD_USB_DEVICE` (bus-port hex) or `FUJIMOD_USB_PROXY_URL`.
+
+- **P2e — memory dump + boot-ROM read.** The boot-ROM identity is the missing piece blocking the
+  emulator: `xm5-130` declares `start: {kind: "loader"}` with `boot_rom: null`, so the emulator stalls
+  at "Started" (`crates/emulator-camera/src/open.rs:740`). Reading it fills that gap. *(Exact XP5
+  entry point to confirm — `xe4_dram_probe` is the Diagnostic-filter model for EXR/XP4; open item.)*
+- **P2f — exit = pull the battery.** The camera returns to stock.
+
+### P3 — SD-card Fujimod (SD-boot only) · *no internal writes*
+
+- The card is already built: `/tmp/opencode/xm5-sd-card` (`marble_init.bin` + `ffboot.bin` + official
+  `FWUP0034.DAT`). Rebuild if needed: `fujimod-sd-card sd-boot-v1-startup xm5-130`.
+- Boot from SD via the chord (`quick_menu_button` + `front_command_dial.press`). **Verify on first
+  boot** that the boot ROM loads the whole firmware from the card and that nothing is written to
+  internal flash.
+- Fujimod state lives as **JSON on the SD** (the repo's safety model), never in internal settings.
+
+### P4 — mod prototyping (SD / emulator validated)
+
+- Validate against the emulator (unicorn engine — the default `hypervisor` backend is macOS-only):
+  `fujimod-emulator boot --camera <file>` with the camera description written to a file.
+- 73 queued mods for xm5; start with the smallest well-defined ones (the `stock/film-simulations`
+  emulator-track FAIL is a small, well-defined bug).
+- Nothing is committed to internal flash until the user explicitly chooses (§6).
+
+---
+
+## 5. Safety ordering (from `crates/WORKFLOWS.md`)
+
+Service mode first → arm the factory-reset guard → verify stock regions before writes → allowlisted
+writes, each read back → one write attempt, never retried → restore callbacks on every exit path →
+stop when uncertain.
+
+---
+
+## 6. Deferred — the persistent internal writes (out of scope)
+
+| Item | Rung | Why deferred |
+|---|---|---|
+| Enable-debug-mode | 5 | First *persistent* internal write; gated on the P2 backup existing first |
+| Internal mod install / firmware update to internal | 7 | Point of no return; still SD-boot dual-bootable afterwards |
+| Per-body factory calibration changes | 7 | Highest-risk data; restorable only via the P2 backup |
+
+---
+
+## 7. Success criteria
+
+- A deep backup (whole flash + memory + boot ROM) exists and verifies.
+- The boot-ROM identity is captured ⇒ the emulator boots past "Started".
+- Fujimod boots from SD on real hardware, with state on the card.
+- At any point, pulling the battery returns the camera to stock.
+
+---
+
+## 8. Open questions / risks
+
+1. **X-M5 service chord is unknown** — discovery is empirical (P2a). If no chord exists, the deep
+   backup (P2) is unreachable and only the PTP-level work (already done) is available.
+2. **ff80 reachability in normal mode** — P1 answers this; it decides whether P2 can be skipped.
+3. **XP5 memory-dump / boot-ROM entry point** — needs confirmation (P2e).
+4. **Service-mode side effects** — verify chord entry leaves no persistent trace and that the
+   OFF-switch factory-reset trap is understood before the first entry.
