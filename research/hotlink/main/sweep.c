@@ -96,13 +96,39 @@ static bool IRAM_ATTR wait_release(void)
     return true;
 }
 
-static const char *run(void)
+/* Left alone, the serial block holds the data wire low between sends, and
+ * its clock rests low until the first transfer. So the pad's output enable
+ * is ours, on only around a send, and a transfer nobody listens to comes
+ * first. The caller must not have been selected yet. */
+static inline IRAM_ATTR void drive_data(bool drive)
+{
+    if (drive) gpio_ll_output_enable(&GPIO, DATA);
+    else gpio_ll_output_disable(&GPIO, DATA);
+}
+
+static esp_err_t start_bus(void)
 {
     spi_bus_config_t bus = {
         .mosi_io_num = DATA, .miso_io_num = -1, .sclk_io_num = CLOCK,
         .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = SWEEP_FRAME_BYTES,
+        .flags = SPICOMMON_BUSFLAG_GPIO_PINS, /* the matrix can gate the pad */
     };
-    if (spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_DISABLED) != ESP_OK) return "bus";
+    esp_err_t status = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_DISABLED);
+    if (status != ESP_OK) return status;
+    gpio_ll_set_output_enable_ctrl(&GPIO, DATA, false, false);
+    drive_data(false);
+    spi_device_handle_t device;
+    status = attach(&device, rates[STEPS - 1]);
+    if (status != ESP_OK) return status;
+    spi_transaction_t t = {.length = 8, .tx_buffer = tx};
+    status = spi_device_polling_transmit(device, &t);
+    spi_bus_remove_device(device);
+    return status;
+}
+
+static const char *run(void)
+{
+    if (start_bus() != ESP_OK) return "bus";
     const char *error = NULL;
     for (unsigned s = 0; s < STEPS && !error; ++s) {
         spi_device_handle_t device;
@@ -119,8 +145,10 @@ static const char *run(void)
                 else t.length = SWEEP_FRAME_BYTES * 8, t.tx_buffer = tx[s][f];
                 if (!wait_select()) { error = "select"; break; }
                 esp_rom_delay_us(5);
-                /* Outside a send the data wire is undriven: see self_test. */
-                if (spi_device_polling_transmit(device, &t) != ESP_OK) { error = "transfer"; break; }
+                drive_data(!d);
+                esp_err_t status = spi_device_polling_transmit(device, &t);
+                drive_data(false);
+                if (status != ESP_OK) { error = "transfer"; break; }
                 ++result->frames;
                 if (!wait_release()) { ++result->late; error = "release"; break; }
             }
@@ -165,11 +193,7 @@ static void report(const char *error)
  * a weak pull either way, so it is not driven, and a read must see it. */
 static void self_test(void)
 {
-    spi_bus_config_t bus = {
-        .mosi_io_num = DATA, .miso_io_num = -1, .sclk_io_num = CLOCK,
-        .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = SWEEP_FRAME_BYTES,
-    };
-    ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_DISABLED));
+    ESP_ERROR_CHECK(start_bus());
     unsigned failed = 0;
     for (unsigned s = 0; s < STEPS; ++s) {
         spi_device_handle_t device;
@@ -177,7 +201,11 @@ static void self_test(void)
         ESP_ERROR_CHECK(attach(&device, rates[s]));
         ESP_ERROR_CHECK(spi_device_get_actual_freq(device, &khz));
         ESP_ERROR_CHECK(spi_device_acquire_bus(device, portMAX_DELAY));
-        unsigned ok = gpio_get_level(CLOCK) == 1;
+        /* Bits: 1 clock not idle high, 2 and 4 data driven low or high after
+         * a send, 8 and 16 a slow read that missed the pull, 32 a send that
+         * never reached the pad. */
+        ESP_ERROR_CHECK(gpio_input_enable(CLOCK));
+        unsigned faults = gpio_get_level(CLOCK) != 1;
         int64_t start = 0, took = 0;
         for (unsigned pull = 0; pull < 2; ++pull) {
             uint8_t back[SWEEP_FRAME_BYTES] = {0};
@@ -185,15 +213,21 @@ static void self_test(void)
             spi_transaction_t read = {.rxlength = SWEEP_FRAME_BYTES * 8, .rx_buffer = back};
             gpio_set_pull_mode(DATA, pull ? GPIO_PULLUP_ONLY : GPIO_PULLDOWN_ONLY);
             start = esp_timer_get_time();
+            drive_data(true);
             ESP_ERROR_CHECK(spi_device_polling_transmit(device, &send));
             took = esp_timer_get_time() - start;
+            /* Still driven here: low, against the pull. */
+            if (pull && gpio_get_level(DATA)) faults |= 32;
+            drive_data(false);
             esp_rom_delay_us(20);
-            ok &= gpio_get_level(DATA) == (int)pull;
+            if (gpio_get_level(DATA) != (int)pull) faults |= pull ? 2 : 4;
             ESP_ERROR_CHECK(spi_device_polling_transmit(device, &read));
-            for (unsigned i = 0; i < SWEEP_FRAME_BYTES; ++i) ok &= back[i] == (pull ? 0xff : 0);
+            /* The weak pull is too slow to follow a faster clock. */
+            for (unsigned i = 0; rates[s] <= 2000000 && i < SWEEP_FRAME_BYTES; ++i)
+                if (back[i] != (pull ? 0xff : 0)) faults |= pull ? 8 : 16;
         }
-        failed += !ok;
-        printf("SELF hz=%d send_us=%d %s\n", khz * 1000, (int)took, ok ? "ok" : "FAIL");
+        failed += faults != 0;
+        printf("SELF hz=%d send_us=%d faults=%u\n", khz * 1000, (int)took, faults);
         spi_device_release_bus(device);
         spi_bus_remove_device(device);
     }

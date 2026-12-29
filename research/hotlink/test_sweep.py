@@ -22,7 +22,7 @@ class TestSweep(unittest.TestCase):
                 parse_sweep(console().replace(old, new, 1))
 
     def test_self_test_needs_every_rate(self):
-        text = ''.join(f'SELF hz={s} send_us=9 ok\n' for s in range(STEPS)) + 'SELF_END failed=0\n'
+        text = ''.join(f'SELF hz={s} send_us=9 faults=0\n' for s in range(STEPS)) + 'SELF_END failed=0\n'
         self.assertEqual(len(parse_self_test(text)), STEPS)
         with self.assertRaises(ValueError):
             parse_self_test(text.replace('SELF hz=3 ', ''))

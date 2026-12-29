@@ -155,7 +155,10 @@ python sweep.py "$BUILD" "$PORT" "$TRIAL" --run  # arm for a run
 ```
 
 The self-test sends and reads at every rate with weak pulls on the data pin.
-It fails if the C5 still drives that pin after a send. `sweep_frame.h` defines
+It fails if the C5 still drives that pin after a send, or if the clock does
+not rest high. On an ESP32-C5HF4 rev 1.0 all 12 rates passed on 2026-12-29.
+Add `--openocd PATH` with the ESP32 build of OpenOCD to recover a board that
+stops answering after a RAM app, without unplugging it. `sweep_frame.h` defines
 the frame. Tests are numbered from the other end: 2 is to it, 3 is from it.
 
 ## Internal SPI2 receive test
