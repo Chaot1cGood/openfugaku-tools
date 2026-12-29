@@ -1,5 +1,7 @@
 if(CONFIG_HOTLINK_INTERNAL_TEST)
     set(source "internal.c")
+elseif(CONFIG_HOTLINK_CLOCK_SWEEP)
+    set(source "sweep.c")
 else()
     set(source "peer.c")
 endif()

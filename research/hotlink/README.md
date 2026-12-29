@@ -130,6 +130,34 @@ W0–W15 window, refuses a 65th byte and checks the guest cannot rearm
 before release. The model rejects unsupported behavior. This does not
 exercise a booted ESP-IDF driver, DMA or a physical clock.
 
+## Clock sweep
+
+This profile makes the C5 the clock source on three wires: select in, clock
+out and one shared data wire. It finds the fastest clock the other end
+accepts, from 250 kHz to 40 MHz, 16 frames of 32 bytes each way per rate.
+
+| Signal | GPIO | Direction on C5 |
+| --- | ---: | --- |
+| Select | 10 | In |
+| Clock | 6 | Out, only during a run |
+| Data | 7 | Out while sending, otherwise in |
+
+Put 330 ohms in series with each wire and join the grounds. All three pins
+stay inputs until the run is armed with `c` and the other end then pulls
+select low five times for 50 us. The C5 clocks one frame each time select goes
+low and lets go of the wires when it stays high for 100 ms.
+
+```sh
+idf.py -B "$BUILD" -D SDKCONFIG="$BUILD/sdkconfig" \
+  -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.sweep' build
+python sweep.py "$BUILD" "$PORT" "$TRIAL"        # self-test, nothing connected
+python sweep.py "$BUILD" "$PORT" "$TRIAL" --run  # arm for a run
+```
+
+The self-test sends and reads at every rate with weak pulls on the data pin.
+It fails if the C5 still drives that pin after a send. `sweep_frame.h` defines
+the frame. Tests are numbered from the other end: 2 is to it, 3 is from it.
+
 ## Internal SPI2 receive test
 
 This separate profile builds a pure RAM image for an isolated C5 on USB.

@@ -7,9 +7,9 @@ import time
 from types import SimpleNamespace
 
 
-def check_image(config, image):
+def check_image(config, image, app='HOTLINK_INTERNAL_TEST'):
     for key in ('APP_BUILD_TYPE_RAM', 'APP_BUILD_TYPE_PURE_RAM_APP',
-                'ESP_CONSOLE_USB_SERIAL_JTAG', 'HOTLINK_INTERNAL_TEST'):
+                'ESP_CONSOLE_USB_SERIAL_JTAG', app):
         if config.get(key) is not True:
             raise ValueError(f'Required setting missing: {key}')
     if config.get('IDF_TARGET') != 'esp32c5':
