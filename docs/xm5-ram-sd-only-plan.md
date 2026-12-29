@@ -115,15 +115,38 @@ stops after step 2."*
 - **P2b — enter service mode; confirm re-enumeration.** The camera should present `04cb:ff80` (the
   `Diagnostic` filter requires that PID; `crates/usb/src/connection.rs:96-98`). Confirm with
   `lsusb -d 04cb`.
-- **P2c — stage the flash-reader artifact** (inputs from `catalog/firmware/xm5/1.30/`):
+- **P2c — memory dump (Path A: no reader authoring).** `state::dump`
+  (`crates/workflows/src/state.rs:18-28`) reads the catalog state regions through the qualified bulk
+  path — **no reader artifact required** — and `catalog/firmware/xm5/1.30/state.generated.json`
+  declares **dram (2 GiB), boot-rom @ `0xFFC00000` (256 KiB) and boot-sram @ `0xFF800000`
+  (256 KiB)**. This dump therefore captures the boot-ROM identity the emulator is missing
+  (`progress.generated.json` records `boot_rom: null`; the emulator stalls at "Started",
+  `crates/emulator-camera/src/open.rs:740`). Needs: a service session (the chord) plus a small new
+  Rust example calling `state::dump` (no CLI example exists yet; the JS bindings expose
+  `dump_state`). The `service_capture_plan` FACTS doc is mostly stageable from the catalog
+  (product "X-M5", internal_version "2.06", guard `0xa3` / debug `0xf7` offsets, code ranges) plus
+  a few service-mode located facts:
 
   ```sh
-  cargo run -p fujimod-workflows --example service_capture_plan -- FACTS.json   # offline readiness gate (no USB)
-  cargo run -p fujimod-workflows --example flash_reader_build  -- RECIPE.json   # build + stage the artifact
-  cargo run -p fujimod-workflows --example flash_reader_plan   -- ARTIFACT.json # validate offline against catalog
+  cargo run -p fujimod-workflows --features service-capture --example service_capture_plan -- FACTS.json
   ```
 
-- **P2d — live whole-flash backup** (borrows debug access in RAM, reads flash out, restores):
+- **P2d — whole-flash backup (Path B: author the xp5 reader first).** The `xp5-cmd-callback`
+  transport fails the MappedE1 validation (`transport.is_none()` is required —
+  `crates/workflows/src/flash.rs:111-130`), and **no xp5 reader exists in the repo or its
+  history**: X-T3 *borrows* its stock reader (`research/xt3-511-flash-reader/`), X-H1 is a
+  compiled 128-byte helper (`research/xh1-215-flash-reader/`). Authoring scope (offline, no camera
+  needed; the camera is only for live validation): a compiled aarch64 NAND-aware reader (60 KiB
+  buffer inside a 64 KiB executable reservation) + a load map (locally reverse-engineered
+  units/BSS/source extents — no generator exists in the repo) + callback profile v2 + manifest JSON.
+  Then stage and validate:
+
+  ```sh
+  cargo run -p fujimod-workflows --features artifact-build --example flash_reader_build -- RECIPE.json
+  cargo run -p fujimod-workflows --example flash_reader_plan -- ARTIFACT.json
+  ```
+
+- **P2e — live whole-flash backup** (borrows debug access in RAM, reads flash out, restores):
 
   ```sh
   FUJIMOD_USB_DEVICE=<bus-port-hex> cargo run -p fujimod-workflows --example flash_backup -- \
@@ -133,11 +156,6 @@ stops after step 2."*
   `--execute` runs one stock call per page; `--spare` / `--pages` read subsets
   (`crates/workflows/examples/flash_backup.rs`). Verify integrity by hashing in offset order (per the
   xp5 tests). Device selection uses `FUJIMOD_USB_DEVICE` (bus-port hex) or `FUJIMOD_USB_PROXY_URL`.
-
-- **P2e — memory dump + boot-ROM read.** The boot-ROM identity is the missing piece blocking the
-  emulator: `xm5-130` declares `start: {kind: "loader"}` with `boot_rom: null`, so the emulator stalls
-  at "Started" (`crates/emulator-camera/src/open.rs:740`). Reading it fills that gap. *(Exact XP5
-  entry point to confirm — `xe4_dram_probe` is the Diagnostic-filter model for EXR/XP4; open item.)*
 - **P2f — exit = pull the battery.** The camera returns to stock.
 
 ### P3 — SD-card Fujimod (SD-boot only) · *no internal writes*
@@ -193,6 +211,9 @@ stop when uncertain.
    unreachable and only the PTP-level work (already done) is available.
 2. ~~ff80 reachability in normal mode~~ — **resolved by P1:** it stalls in normal mode; service mode
    is mandatory.
-3. **XP5 memory-dump / boot-ROM entry point** — needs confirmation (P2e).
+3. **XP5 memory-dump entry point — RESOLVED:** `state::dump` covers dram + boot-rom + boot-sram with
+   no reader artifact (P2c, Path A). The remaining open item is the **xp5 reader authoring** for the
+   whole-flash backup (P2d, Path B) — a real reverse-engineering effort with no in-repo worked
+   example.
 4. **Service-mode side effects** — verify chord entry leaves no persistent trace and that the
    OFF-switch factory-reset trap is understood before the first entry.
